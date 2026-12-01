@@ -35,7 +35,7 @@ flowchart TB
     FW -.-> FL["Firewall log: gateway source, destination and action<br/>No original client IP or LinkID"]
 ```
 
-The gateway's `AzureDiagnostics` records contained distinct LinkIDs, which map to the approved endpoint connections. In the retest, `AGWAccessLogs` did not retain LinkID. Neither gateway log mode provided the outbound source port needed to match a gateway session to an individual Firewall decision.
+The TCP listener's legacy `AzureDiagnostics` access records contained `linkId_d`, which maps to the approved private endpoint connection. The resource-specific `AGWAccessLogs` records in this lab did not retain the ID. Neither log mode provided a populated backend source port for the tested TCP listener. The logged `clientPort_d` is the frontend client port, not the gateway-to-Firewall port. The [Firewall application-rule schema](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/tables/azfwapplicationrule) records the gateway-side `SourceIp` and `SourcePort`, FQDN and decision; it has no LinkID or raw PROXY header to parse. Time and destination alone do not reliably join concurrent requests.
 
 ## Observed results
 
@@ -45,6 +45,14 @@ The gateway's `AzureDiagnostics` records contained distinct LinkIDs, which map t
 | VNet B | Allowed | Denied | Blocked |
 
 Both spokes received a certificate-verified HTTP 200 from the allowed origin. The test confirmed both named and default denies. A Premium rule with TLS inspection enabled did not decrypt HTTPS inside explicit CONNECT in this test and did not add VNet identity to the Firewall logs.
+
+## TLS, mTLS and caller identity
+
+The working path is plaintext CONNECT to the proxy, then TLS from the client to the origin inside the tunnel. A gateway TLS listener with [strict mTLS](https://learn.microsoft.com/en-us/azure/application-gateway/mutual-authentication-overview) can authenticate callers using an HTTPS proxy, but the gateway still opens a separate backend connection to Firewall. That native mTLS path was not tested end to end. App Gateway's HTTP(S) Private Link header is not emitted by a TCP/TLS listener.
+
+An isolated TCP-fixture test sent a TLS ClientHello from each spoke. Enabling [Layer 4 client IP preservation](https://learn.microsoft.com/en-us/azure/application-gateway/proxy-protocol-header) prepended PROXY v1 with the same overlapping client IP and different client source ports, but no LinkID. It did not change the socket source seen by the backend. In the follow-up with Azure Firewall Premium as the actual backend, both spokes received CONNECT 400 with PROXY v1 enabled, even for an allowed origin. The baseline with PROXY v1 disabled returned CONNECT 200 and a certificate-verified origin HTTP 200; the named deny returned CONNECT 470. The four baseline Firewall rule records showed one gateway-side source address and no TLS inspection.
+
+A useful enhancement would carry a service-authenticated Private Link ID to Firewall for policy and logging, or expose a common backend flow ID for audit correlation alone.
 
 **When to use it:** This fits a common allowlist with VNet attribution at the gateway. If Firewall must apply different policies by spoke, evaluate separate gateways in distinct hub subnets feeding one shared Firewall. That variant was not tested here.
 
